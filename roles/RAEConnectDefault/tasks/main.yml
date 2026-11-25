@@ -17,63 +17,76 @@
     mode: '0644'
   become: true
 
+# Every 5 minutes, but the playbook only plays when this repo has changed (-o), and one copy at a time
+# (flock). Before, every kit played all of it every 5 minutes. The nightly run below plays it in full
+# whatever happened, to put back anything that drifted.
 - name: Ansible Update
   ansible.builtin.cron:
     name: "Ansible Update"
     minute: "*/5"
     hour: "*"
+    # ------------------------------------- IMPORTANT! CHANGE BRANCH NAME WHEN MERGING! -VVV- (here and in the nightly run) ----------------
+    job: "flock -n /run/lock/rae-ansible-pull.lock ansible-pull -o -U https://github.com/rae-corporation/RAEConnectAnsible.git -C main site.yml >> /var/log/rae_connect_asnible.log 2>&1"
+
+- name: Ansible nightly full run
+  ansible.builtin.cron:
+    name: "Ansible nightly full run"
+    minute: "{{ 60 | random(seed=ansible_machine_id | default('kit')) }}"
+    hour: "3"
     # ------------------------------------- IMPORTANT! CHANGE BRANCH NAME WHEN MERGING! -VVV- ----------------------------------------------------
-    job: "ansible-pull -U https://github.com/rae-corporation/RAEConnectAnsible.git -C main site.yml >> /var/log/rae_connect_asnible.log 2>&1"
+    job: "flock -w 900 /run/lock/rae-ansible-pull.lock ansible-pull -U https://github.com/rae-corporation/RAEConnectAnsible.git -C main site.yml >> /var/log/rae_connect_asnible.log 2>&1"
+
+# apt runs, and refreshes its package lists, only for a package that is missing. Before, each of the three
+# apt tasks ran apt-get update on every play: 864 times a day per kit.
+- name: Read installed packages
+  ansible.builtin.package_facts:
+    manager: auto
 
 - name: Install dotnet SDK
   ansible.builtin.apt:
     name: dotnet-sdk-6.0
     update_cache: yes
   become: true
+  when: "'dotnet-sdk-6.0' not in ansible_facts.packages"
 
 - name: Install dotnet 9
   ansible.builtin.apt:
     name: aspnetcore-runtime-9.0
     update_cache: yes
   become: true
+  when: "'aspnetcore-runtime-9.0' not in ansible_facts.packages"
 
-
-
-# DOES STAGE BRANCH FILE EXIST???
-- name: Check if update staging file exists
-  ansible.builtin.stat:
-    path: /stageBranchEnabled.txt
-  register: stage_branch
-
-# DOES DEV BRANCH FILE EXIST???
-- name: Check if update staging file exists
-  ansible.builtin.stat:
-    path: /devBranchEnabled.txt
-  register: dev_branch
-
-# IF NEITHER, COPY NORMAL UPDATE SCRIPT
-- name: Copy Update.sh
+# The kit updater (updater/README.md). It replaces Update.sh, StagedUpdate.sh and DevUpdate.sh, and reads
+# the dev and stage flags itself, so a channel change no longer waits for this playbook. The cron line that
+# runs /RAEConnect/update comes from the kit image; /RAEConnect/update now only starts the updater.
+# The updater goes first, so the shim never points at a missing file.
+- name: Copy the kit updater
   ansible.builtin.copy:
-    src: ./Update.sh
-    dest: /RAEConnect/update
-  when: stage_branch.stat.exists == false and dev_branch.stat.exists == false
+    src: "{{ playbook_dir }}/updater/rae-update"
+    dest: /usr/local/sbin/rae-update
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
 
-# IF STAGE EXISTS AND DEV DOESN'T, COPY STAGED UPDATE SCRIPT
-- name: Copy StagedUpdate.sh
+- name: Point /RAEConnect/update at the kit updater
   ansible.builtin.copy:
-    src: ./StagedUpdate.sh
+    src: "{{ playbook_dir }}/updater/update-shim"
     dest: /RAEConnect/update
-  when: stage_branch.stat.exists == true and dev_branch.stat.exists == false
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
 
-# IF DEV EXISTS, COPY DEV UPDATE SCRIPT
-- name: Copy DevUpdate.sh
+- name: Rotate the update and Ansible logs
   ansible.builtin.copy:
-    src: ./DevUpdate.sh
-    dest: /RAEConnect/update
-  when: dev_branch.stat.exists == true
+    src: "{{ playbook_dir }}/updater/logrotate-rae-connect"
+    dest: /etc/logrotate.d/rae-connect
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
 
-
-   
 - name: Copy DashboardUpdate.sh
   ansible.builtin.copy:
     src: ./DashboardUpdate.sh
@@ -85,6 +98,7 @@
     name: kea
     update_cache: yes
   become: true
+  when: "'kea' not in ansible_facts.packages"
 
 - name: Copy kea-dhcp4.conf
   ansible.builtin.copy:

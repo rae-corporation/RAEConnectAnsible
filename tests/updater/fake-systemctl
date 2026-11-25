@@ -1,0 +1,58 @@
+#!/bin/bash
+# Stands in for systemctl in the updater tests: one service, run by a small supervisor that behaves like
+# Restart=always (5 exits within 10 s put the unit in "failed"). State lives in $RAE_TEST_SVC; every call
+# is appended to $RAE_TEST_SVC/calls.
+#   show <unit> -p <Property> --value       ActiveState, NRestarts, WorkingDirectory
+#   start | stop | reset-failed | daemon-reload
+set -u
+S=$RAE_TEST_SVC
+echo "$*" >>"$S/calls"
+
+# the drop-in's last ExecStart wins over the unit's, as with systemd
+exec_start() {
+	local line=""
+	if [ -f "$RAE_TEST_DROPIN" ]; then line=$(grep '^ExecStart=.' "$RAE_TEST_DROPIN" | tail -n 1); fi
+	[ -n "$line" ] || line="ExecStart=$(cat "$S/ExecStart")"
+	printf '%s' "${line#ExecStart=}"
+}
+
+supervise() {
+	local exits=0 first
+	first=$(date +%s)
+	while :; do
+		# shellcheck disable=SC2086 # the command line is split into words on purpose
+		$1
+		exits=$((exits + 1))
+		if [ "$exits" -ge 5 ] && [ $(($(date +%s) - first)) -le 10 ]; then
+			echo failed >"$S/ActiveState"
+			return
+		fi
+		echo $(($(cat "$S/NRestarts") + 1)) >"$S/NRestarts"
+		sleep 0.2
+	done
+}
+
+case ${1:-} in
+show) cat "$S/$4" 2>/dev/null || true ;;
+start)
+	[ "$(cat "$S/ActiveState")" = active ] && exit 0
+	echo active >"$S/ActiveState"
+	cmd=$(exec_start)
+	# its own session, so stop can take the supervisor and the program down together
+	setsid bash -c "$(declare -f supervise); S='$S'; supervise '$cmd'" </dev/null >/dev/null 2>&1 &
+	echo $! >"$S/pid"
+	;;
+stop)
+	if [ -f "$S/pid" ]; then
+		kill -TERM -- "-$(cat "$S/pid")" 2>/dev/null
+		rm -f "$S/pid"
+	fi
+	echo inactive >"$S/ActiveState"
+	;;
+reset-failed) if [ "$(cat "$S/ActiveState")" = failed ]; then echo inactive >"$S/ActiveState"; fi ;;
+daemon-reload) ;;
+*)
+	echo "fake-systemctl: not supported: $*" >&2
+	exit 1
+	;;
+esac

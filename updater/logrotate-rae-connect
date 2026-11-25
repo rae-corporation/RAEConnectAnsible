@@ -1,0 +1,9 @@
+# From RAEConnectAnsible. These logs had no limit: 55 MB and 47 MB on one kit by November 2026.
+/RAEConnect/update.log /ConnectDashboard/update.log /var/log/rae_connect_asnible.log {
+    size 1M
+    rotate 4
+    compress
+    copytruncate
+    missingok
+    notifempty
+}

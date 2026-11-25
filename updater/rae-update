@@ -1,0 +1,490 @@
+#!/bin/bash
+# rae-update: installs the RAE Connect program on a kit without ever writing over the running copy.
+# It ships from RAEConnectAnsible and replaces Update.sh, StagedUpdate.sh and DevUpdate.sh.
+#
+# Root's crontab runs it every 5 minutes through /RAEConnect/update. One run:
+#   1. takes a lock, so a second copy exits at once (a download can take an hour on a weak link);
+#   2. stops copies of the old update script that are still running;
+#   3. reads the channel from the dev and stage flag files and fetches that feed's checksum.
+#      A fetch that fails, or returns anything but a sha256, means "no change";
+#   4. gets that zip (the cache, the old updater's copy, or a download that resumes where the last
+#      run stopped) and checks it against the checksum;
+#   5. extracts it into its own folder under releases/, never over the running program;
+#   6. points current at it with one rename and restarts the service;
+#   7. checks health: the new process rewrote version.txt and systemd saw no crash for a minute;
+#   8. records it as installed, or switches back and marks it bad so it is not tried again.
+# Every run also checks the installed release's files and that the service is running, and repairs
+# either from what is on the kit.
+#
+# Under /RAEConnect:
+#   current -> releases/<sha256>     what the service runs, through a systemd drop-in
+#   releases/<sha256>/               complete, checked releases: the installed one and the one before
+#   cache/<sha256>.zip               their zips, for repairs
+#   partial/<sha256>/connect.zip     a download in progress
+#   state/                           installed, previous, bad, lock
+# The program's own files (name.txt, Backup/, errors.txt...) stay in its working folder, / on kits.
+# The old install's files in /RAEConnect itself are left alone: they are the fallback if the first
+# release fails.
+
+# Started by sh? Run under bash.
+if [ -z "${BASH_VERSION:-}" ]; then exec /bin/bash "$0" "$@"; fi
+
+set -uo pipefail # no -e: each failure is handled where it happens
+shopt -s nullglob
+umask 022
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+# ---- settings (the RAE_UPDATE_* variables are for the tests; kits use the defaults)
+
+ROOT=${RAE_UPDATE_ROOT:-/RAEConnect}
+SERVICE=${RAE_UPDATE_SERVICE:-RAEConnect}
+DOTNET=${RAE_UPDATE_DOTNET:-/usr/bin/dotnet}
+SYSTEMCTL=${RAE_UPDATE_SYSTEMCTL:-systemctl}
+UNIT_DIR=${RAE_UPDATE_UNIT_DIR:-/etc/systemd/system}
+FEED_PRODUCTION=${RAE_UPDATE_FEED_PRODUCTION:-http://connect.external.rae-corp.com}
+FEED_STAGE=${RAE_UPDATE_FEED_STAGE:-http://connectstage.external.rae-corp.com}
+FEED_DEV=${RAE_UPDATE_FEED_DEV:-http://connectdev.external.rae-corp.com}
+HEALTH_START_SEC=${RAE_UPDATE_HEALTH_START_SEC:-120}   # for the new process to write version.txt
+HEALTH_STABLE_SEC=${RAE_UPDATE_HEALTH_STABLE_SEC:-60}  # then to keep running without a crash
+DOWNLOAD_MAX_SEC=${RAE_UPDATE_DOWNLOAD_MAX_SEC:-10800} # one run's download; the next run resumes it
+WGET_WAITRETRY=${RAE_UPDATE_WGET_WAITRETRY:-30}
+MIN_FREE_MB=${RAE_UPDATE_MIN_FREE_MB:-200}
+STALLED_RUNS_MAX=12 # failed runs in a row without a byte of progress before a download starts over
+
+DLL=RAEConnectServer.dll
+STATE=$ROOT/state
+RELEASES=$ROOT/releases
+CACHE=$ROOT/cache
+PARTIAL=$ROOT/partial
+CURRENT=$ROOT/current
+LEGACY_ZIP=$ROOT/RAEConnectServer.zip
+DROPIN=$UNIT_DIR/$SERVICE.service.d/rae-update.conf
+
+DATA=""   # the program's working folder ("" for /), read from the unit in main
+WANT=""   # the sha256 the feed offers this run
+ZIP=""    # set by get_zip
+REBUILT=0 # set by ensure_release
+
+# ---- small helpers
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+short() { printf '%.12s' "${1:-none}"; }
+sha256_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+read_state() { cat "$STATE/$1" 2>/dev/null; }
+write_state() { printf '%s\n' "$2" >"$STATE/$1.tmp" && mv -f "$STATE/$1.tmp" "$STATE/$1"; }
+is_bad() { grep -qxF "$1" "$STATE/bad" 2>/dev/null; }
+mark_bad() {
+	{
+		tail -n 19 "$STATE/bad" 2>/dev/null
+		printf '%s\n' "$1"
+	} >"$STATE/bad.tmp" && mv -f "$STATE/bad.tmp" "$STATE/bad"
+}
+# systemctl without the lock's descriptor, so nothing it starts can hold the lock
+svc() { "$SYSTEMCTL" "$@" 9>&-; }
+prop() { svc show "$SERVICE" -p "$1" --value 2>/dev/null; }
+legacy_ok() { [ "$(head -c 2 "$ROOT/$DLL" 2>/dev/null)" = MZ ]; }
+
+enough_space() {
+	local free
+	free=$(df -Pm "$ROOT" 2>/dev/null | awk 'NR == 2 { print $4 }')
+	[ "${free:-0}" -ge "$MIN_FREE_MB" ] && return 0
+	log "only ${free:-?} MB free under $ROOT, $MIN_FREE_MB needed: not updating"
+	return 1
+}
+
+is_ancestor() {
+	local pid=$$
+	while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+		[ "$pid" = "$1" ] && return 0
+		pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+	done
+	return 1
+}
+
+# ---- the old update script
+
+# The script this one replaces ran as /bin/bash /RAEConnect/update (this one runs from
+# /usr/local/sbin), downloaded to RAEConnectServer.zip.new and .sha256.new, then stopped the service
+# and unzipped over the live program. Copies of it can still be running on the first run. Their
+# shells go first: a wget killed first lets its shell carry on to unzip a partial file.
+stop_old_updaters() {
+	local root pid shells=() workers=()
+	root=$(readlink -f "$ROOT")
+	for pid in $(pgrep -x -f "(/usr)?/bin/bash $ROOT/update"); do
+		is_ancestor "$pid" || shells+=("$pid")
+	done
+	for pid in $(pgrep -f 'RAEConnectServer\.zip(\.sha256)?\.new|unzip -o RAEConnectServer\.zip'); do
+		[ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$root" ] && workers+=("$pid")
+	done
+	[ "${#shells[@]}" -gt 0 ] || [ "${#workers[@]}" -gt 0 ] || return 0
+	log "stopping the old update script: ${#shells[@]} shells, then ${#workers[@]} of their processes"
+	if [ "${#shells[@]}" -gt 0 ]; then
+		kill -TERM "${shells[@]}" 2>/dev/null
+		sleep 1
+	fi
+	if [ "${#workers[@]}" -gt 0 ]; then
+		kill -TERM "${workers[@]}" 2>/dev/null
+		sleep 1
+	fi
+	kill -KILL "${shells[@]}" "${workers[@]}" 2>/dev/null
+	rm -f "$ROOT/RAEConnectServer.zip.new" "$ROOT/RAEConnectServer.zip.sha256.new"
+}
+
+# ---- the feed
+
+# version.txt and the channel flags live in the program's working folder: the unit's
+# WorkingDirectory, / when it sets none (as on kits today)
+data_dir() {
+	local dir
+	dir=$(prop WorkingDirectory)
+	dir=${dir#-}
+	[ -n "$dir" ] || dir=/
+	printf '%s' "${dir%/}"
+}
+
+channel() {
+	if [ -e "$DATA/devBranchEnabled.txt" ]; then
+		echo dev
+	elif [ -e "$DATA/stageBranchEnabled.txt" ]; then
+		echo stage
+	else
+		echo production
+	fi
+}
+
+feed_for() {
+	case $1 in
+	dev) echo "$FEED_DEV" ;;
+	stage) echo "$FEED_STAGE" ;;
+	*) echo "$FEED_PRODUCTION" ;;
+	esac
+}
+
+# The build writes connect.zip.sha256 with certutil: a header line, the hash (older Windows puts a
+# space between byte pairs), a footer line, CRLF endings. Prints the hash, or nothing at all.
+fetch_hash() {
+	local tmp hash=""
+	tmp=$(mktemp "$STATE/sha256.XXXXXX") || return 0
+	if wget -q -T 30 -t 2 -O "$tmp" "$1/connect.zip.sha256" 9>&- && [ "$(stat -c %s "$tmp")" -lt 4096 ]; then
+		hash=$(tr -d ' \r' <"$tmp" | grep -m1 -i -x -E '[0-9a-f]{64}' | tr 'A-F' 'a-f')
+	fi
+	rm -f "$tmp"
+	printf '%s' "$hash"
+}
+
+# Sets ZIP to a zip whose sha256 is $1: the cached copy, the old updater's copy, or a download from
+# feed $2 (none when $2 is empty) that resumes where the last run stopped.
+get_zip() {
+	local hash=$1 feed=$2 zip=$CACHE/$1.zip part=$PARTIAL/$1 before after rc stalls=0
+	ZIP=""
+	if [ -f "$zip" ] && [ "$(sha256_of "$zip")" = "$hash" ]; then
+		ZIP=$zip
+		return 0
+	fi
+	rm -f "$zip"
+	if [ -f "$LEGACY_ZIP" ] && [ "$(sha256_of "$LEGACY_ZIP")" = "$hash" ]; then
+		if cp -f "$LEGACY_ZIP" "$zip.tmp" && mv -f "$zip.tmp" "$zip" && [ "$(sha256_of "$zip")" = "$hash" ]; then
+			log "$(short "$hash"): using the old updater's copy, no download"
+			ZIP=$zip
+			return 0
+		fi
+		rm -f "$zip" "$zip.tmp"
+	fi
+	if [ -z "$feed" ]; then
+		log "$(short "$hash"): no good copy on the kit, and the feed is not offering it"
+		return 1
+	fi
+	enough_space || return 1
+	mkdir -p "$part" || return 1
+	before=$(stat -c %s "$part/connect.zip" 2>/dev/null || echo 0)
+	log "$(short "$hash"): downloading from $feed, from byte $before"
+	# in its own folder and under its own name: wget -c resumes a file only by the name it would give it
+	(cd "$part" && timeout "$DOWNLOAD_MAX_SEC" wget -c -nv -T 60 -t 5 --waitretry="$WGET_WAITRETRY" "$feed/connect.zip")
+	rc=$?
+	after=$(stat -c %s "$part/connect.zip" 2>/dev/null || echo 0)
+	if [ "$rc" -ne 0 ]; then
+		if [ "$after" -le "$before" ]; then
+			stalls=$(($(cat "$part/stalls" 2>/dev/null || echo 0) + 1))
+		fi
+		if [ "$stalls" -ge "$STALLED_RUNS_MAX" ]; then
+			log "$(short "$hash"): no progress in $stalls runs, the download starts over"
+			rm -rf "$part"
+		else
+			echo "$stalls" >"$part/stalls"
+			log "$(short "$hash"): download stopped at byte $after (wget exit $rc), the next run resumes it"
+		fi
+		return 1
+	fi
+	if [ "$(sha256_of "$part/connect.zip")" != "$hash" ]; then
+		log "$(short "$hash"): the downloaded zip does not match its checksum, discarded"
+		rm -rf "$part"
+		return 1
+	fi
+	if ! mv -f "$part/connect.zip" "$zip"; then
+		return 1
+	fi
+	rm -rf "$part"
+	ZIP=$zip
+}
+
+# ---- releases
+
+# Extracts checked zip $2 into releases/$1. unzip exits 1 on the release zips even when all is well
+# (they use backslash separators, which it corrects with a warning), so 1 passes, and every file the
+# zip lists is then checked for its full size: a full disk or a cut-off write leaves files short.
+build_release() {
+	local hash=$1 zip=$2 tmp=$RELEASES/.building rc size name checked=0
+	enough_space || return 1
+	rm -rf "$tmp"
+	mkdir -p "$tmp" || return 1
+	unzip -qq -o "$zip" -d "$tmp" >/dev/null 2>&1
+	rc=$?
+	if [ "$rc" -gt 1 ]; then
+		log "$(short "$hash"): unzip failed with status $rc"
+		rm -rf "$tmp"
+		return 1
+	fi
+	while IFS=$'\t' read -r size name; do
+		name=${name//\\//}
+		case $name in */) continue ;; esac
+		if [ "$(stat -c %s "$tmp/$name" 2>/dev/null)" != "$size" ]; then
+			log "$(short "$hash"): $name came out of the zip short or missing"
+			rm -rf "$tmp"
+			return 1
+		fi
+		checked=$((checked + 1))
+	done < <(unzip -qql "$zip" 2>/dev/null |
+		awk '$1 ~ /^[0-9]+$/ && $3 ~ /^[0-9][0-9]:[0-9][0-9]$/ { size = $1; sub(/^ *[0-9]+ +[^ ]+ +[^ ]+ +/, ""); print size "\t" $0 }')
+	if [ "$checked" -eq 0 ] || [ ! -s "$tmp/$DLL" ]; then
+		log "$(short "$hash"): the zip holds no $DLL"
+		rm -rf "$tmp"
+		return 1
+	fi
+	if ! (cd "$tmp" && find . -type f -printf '%P\0' | sort -z | xargs -0 -r sha256sum) >"$STATE/files.tmp"; then
+		log "$(short "$hash"): could not list the release's files"
+		rm -rf "$tmp"
+		return 1
+	fi
+	mv -f "$STATE/files.tmp" "$tmp/.files.sha256"
+	sync # a power cut must not find the new release with empty files in it
+	rm -rf "${RELEASES:?}/$hash"
+	mv -T "$tmp" "$RELEASES/$hash" || return 1
+	sync
+}
+
+# releases/$1 is complete and no file in it has changed since it was built
+release_ok() {
+	local dir=$RELEASES/$1
+	[ -n "$1" ] && [ -s "$dir/$DLL" ] && [ -s "$dir/.files.sha256" ] &&
+		(cd "$dir" && sha256sum --quiet --strict -c .files.sha256 >/dev/null 2>&1)
+}
+
+# Makes sure releases/$1 is ready, rebuilding it from a good zip when it is not.
+ensure_release() {
+	REBUILT=0
+	release_ok "$1" && return 0
+	if [ -d "$RELEASES/$1" ]; then
+		log "$(short "$1"): files in the release changed or went missing, rebuilding it"
+	fi
+	get_zip "$1" "$2" || return 1
+	build_release "$1" "$ZIP" || return 1
+	REBUILT=1
+}
+
+# ---- the service
+
+dropin_text() {
+	printf '%s\n' \
+		"# Written by rae-update (RAEConnectAnsible): the program runs from the release $CURRENT points at." \
+		"[Service]" \
+		"ExecStart=" \
+		"ExecStart=$DOTNET $CURRENT/$DLL"
+}
+
+# What the service runs: a release's sha256, "legacy" for the old install in /RAEConnect itself, or
+# "other" when the drop-in is not this script's.
+running_release() {
+	local target
+	if [ ! -f "$DROPIN" ]; then
+		echo legacy
+	elif [ "$(cat "$DROPIN")" != "$(dropin_text)" ]; then
+		echo other
+	else
+		target=$(readlink "$CURRENT" 2>/dev/null)
+		echo "${target##*/}"
+	fi
+}
+
+# Points the service at release $1, or at the old install for "legacy". Takes effect at the next start.
+switch_to() {
+	if [ "$1" = legacy ]; then
+		if [ -f "$DROPIN" ]; then
+			rm -f "$DROPIN" || return 1
+			svc daemon-reload || return 1
+		fi
+	else
+		ln -sfn "releases/$1" "$ROOT/.current.new" || return 1
+		mv -Tf "$ROOT/.current.new" "$CURRENT" || return 1
+		if [ "$(cat "$DROPIN" 2>/dev/null)" != "$(dropin_text)" ]; then
+			mkdir -p "${DROPIN%/*}" || return 1
+			dropin_text >"$DROPIN.tmp" || return 1
+			mv -f "$DROPIN.tmp" "$DROPIN" || return 1
+			svc daemon-reload || return 1
+		fi
+	fi
+	sync
+}
+
+# Restarts the service and checks it. Healthy = the new process rewrote version.txt (the program does
+# that first thing, Program.cs:43) and then ran HEALTH_STABLE_SEC without systemd restarting it. None of
+# it needs the cloud: on a dead link a healthy program restarts itself (a systemctl restart, which
+# NRestarts does not count), and that must not roll a good release back.
+restart_and_check() {
+	local stopped restarts state waited=0
+	svc stop "$SERVICE"
+	stopped=$(date +%s)
+	sleep 1.1 # from here on, a write to version.txt has a later mtime and can only be the new process's
+	svc reset-failed "$SERVICE" 2>/dev/null
+	svc start "$SERVICE"
+	restarts=$(prop NRestarts)
+	until [ "$(stat -c %Y "$DATA/version.txt" 2>/dev/null || echo 0)" -gt "$stopped" ]; do
+		if [ "$waited" -ge "$HEALTH_START_SEC" ]; then
+			log "health check: the new process wrote no version.txt within ${HEALTH_START_SEC}s"
+			return 1
+		fi
+		sleep 1
+		waited=$((waited + 1))
+	done
+	sleep "$HEALTH_STABLE_SEC"
+	for _ in 1 2 3; do # it may be restarting itself right now: give it a moment
+		state=$(prop ActiveState)
+		[ "$state" = active ] && break
+		sleep 5
+	done
+	if [ "$state" != active ] || [ "$(prop NRestarts)" != "$restarts" ]; then
+		log "health check: the program crashed (state $state, systemd restarts $restarts -> $(prop NRestarts))"
+		return 1
+	fi
+}
+
+# Self-repair: whatever stopped the service (a crash loop, or an old update script stopped between its
+# "systemctl stop" and its "start"), start it again.
+ensure_running() {
+	local state
+	state=$(prop ActiveState)
+	case $state in active | activating | reloading | deactivating) return 0 ;; esac
+	log "the service is ${state:-in an unknown state}: starting it"
+	svc reset-failed "$SERVICE" 2>/dev/null
+	svc start "$SERVICE"
+}
+
+# Keeps the installed release, the one before it and whatever the service runs. Drops the rest.
+prune() {
+	local keep path hash
+	keep=" $(read_state installed) $(read_state previous) $(running_release) "
+	for path in "$RELEASES"/*/; do
+		hash=$(basename "$path")
+		[[ $keep == *" $hash "* ]] || rm -rf "$path"
+	done
+	for path in "$CACHE"/*.zip; do
+		hash=$(basename "$path" .zip)
+		[[ $keep == *" $hash "* ]] || rm -f "$path"
+	done
+	for path in "$PARTIAL"/*/; do
+		hash=$(basename "$path")
+		[ "$hash" = "$WANT" ] || rm -rf "$path"
+	done
+}
+
+# Switches the service to release $1, checks it, and either records it or goes back.
+install_release() {
+	local target=$1 installed=$2 running=$3 fallback=""
+	if [ "$target" != "$installed" ]; then
+		if [ -n "$installed" ] && release_ok "$installed"; then
+			fallback=$installed
+		elif legacy_ok; then
+			fallback=legacy
+		fi
+	fi
+	log "switching to $(short "$target") (running: $(short "$running"))"
+	if ! switch_to "$target"; then
+		log "could not switch to $(short "$target")"
+		ensure_running
+		return 1
+	fi
+	if restart_and_check; then
+		if [ "$target" != "$installed" ]; then
+			if [ -n "$installed" ]; then write_state previous "$installed"; fi
+			write_state installed "$target"
+			sync
+		fi
+		log "$(short "$target") is installed and healthy"
+		prune
+		return 0
+	fi
+	if [ "$target" = "$installed" ]; then
+		log "$(short "$target") passed its health check before but not now: leaving it running"
+		return 1
+	fi
+	mark_bad "$target"
+	if [ -z "$fallback" ]; then
+		log "$(short "$target") is not healthy and there is nothing to go back to: leaving it running"
+		return 1
+	fi
+	log "$(short "$target") is not healthy: going back to $(short "$fallback")"
+	if switch_to "$fallback" && restart_and_check; then
+		log "back on $(short "$fallback")"
+	else
+		log "$(short "$fallback") is not healthy either"
+	fi
+	return 1
+}
+
+main() {
+	local channel feed installed target running
+	mkdir -p "$STATE" "$RELEASES" "$CACHE" "$PARTIAL" || exit 1
+	exec 9>"$STATE/lock"
+	if ! flock -n 9; then
+		log "another run is still busy"
+		exit 0
+	fi
+
+	stop_old_updaters
+	DATA=$(data_dir)
+	channel=$(channel)
+	feed=$(feed_for "$channel")
+	installed=$(read_state installed)
+	WANT=$(fetch_hash "$feed")
+
+	if [ -z "$WANT" ]; then
+		log "no checksum from $feed ($channel): no change"
+		target=$installed
+		feed=""
+	elif is_bad "$WANT"; then
+		log "$(short "$WANT") failed its health check before: staying on $(short "$installed")"
+		target=$installed
+		feed=""
+	else
+		target=$WANT
+	fi
+
+	if [ -z "$target" ]; then # nothing installed by this script yet, and nothing to install
+		ensure_running
+		return 0
+	fi
+	if ! ensure_release "$target" "$feed"; then
+		ensure_running
+		return 1
+	fi
+	running=$(running_release)
+	if [ "$target" = "$installed" ] && [ "$running" = "$target" ] && [ "$REBUILT" = 0 ]; then
+		if [ "$WANT" = "$target" ]; then log "up to date: $channel $(short "$target")"; fi
+		ensure_running
+		prune
+		return 0
+	fi
+	install_release "$target" "$installed" "$running"
+}
+
+main "$@"

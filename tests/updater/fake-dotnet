@@ -1,0 +1,19 @@
+#!/bin/bash
+# Stands in for "dotnet RAEConnectServer.dll" in the updater tests. A test DLL is one line of text,
+# "MZ <kind> <version>": good writes version.txt and keeps running, late-crash writes it and exits a
+# second later, silent keeps running without writing it, and anything else (crash, an empty or missing
+# file) exits at once.
+read -r _ kind version 2>/dev/null <"$1"
+case ${kind:-} in
+good)
+	printf '%s' "$version" >"$RAE_TEST_DATA/version.txt"
+	exec sleep 100000
+	;;
+late-crash)
+	printf '%s' "$version" >"$RAE_TEST_DATA/version.txt"
+	sleep 1
+	exit 1
+	;;
+silent) exec sleep 100000 ;;
+*) exit 1 ;;
+esac

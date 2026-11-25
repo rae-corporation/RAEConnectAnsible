@@ -1,0 +1,21 @@
+# A change merged here reaches every kit on its branch within 5 minutes, so the updater is checked first.
+name: updater
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck -S warning updater/rae-update updater/update-shim tests/updater/run-tests.sh tests/updater/fake-systemctl tests/updater/fake-dotnet
+
+      - name: Playbook syntax
+        run: pipx run --spec ansible-core ansible-playbook --syntax-check site.yml
+
+      - name: Updater failure tests
+        run: bash tests/updater/run-tests.sh

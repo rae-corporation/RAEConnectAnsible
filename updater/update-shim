@@ -1,0 +1,4 @@
+#!/bin/sh
+# Root's crontab runs this every 5 minutes (the line comes from the kit image). The updater itself is
+# /usr/local/sbin/rae-update, from RAEConnectAnsible: see updater/README.md there.
+exec /usr/local/sbin/rae-update "$@"
