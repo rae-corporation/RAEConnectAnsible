@@ -444,14 +444,21 @@ install_release() {
 	return 1
 }
 
+
+
+
 main() {
 	local channel feed installed target running
 	mkdir -p "$STATE" "$RELEASES" "$CACHE" "$PARTIAL" || exit 1
+
+
+	# Check to see if the lock is in place.
 	exec 9>"$STATE/lock"
 	if ! flock -n 9; then
 		log "another run is still busy"
 		exit 0
 	fi
+
 
 	stop_old_updaters
 	DATA=$(data_dir)
@@ -460,26 +467,40 @@ main() {
 	installed=$(read_state installed)
 	WANT=$(fetch_hash "$feed")
 
+
+	# If there's no sha256 hash
 	if [ -z "$WANT" ]; then
 		log "no checksum from $feed ($channel): no change"
 		target=$installed
 		feed=""
+	# If the hash is listed in the /RAEConnect/state/bad list
 	elif is_bad "$WANT"; then
 		log "$(short "$WANT") failed its health check before: staying on $(short "$installed")"
 		target=$installed
 		feed=""
+	# If these initial checks pass
 	else
 		target=$WANT
 	fi
 
-	if [ -z "$target" ]; then # nothing installed by this script yet, and nothing to install
+	# Nothing to install: this script hasn't installed a release on this kit yet (it still runs the
+	# old install in /RAEConnect), and the feed offered nothing usable (no hash, or a bad one).
+	# Leave the kit as it is, just make sure the program is running, and end the run.
+	if [ -z "$target" ]; then
 		ensure_running
 		return 0
 	fi
+	
+	# Make sure releases/<target> is complete and undamaged. If it's missing, or a file in it has
+	# changed, get its zip (from the cache, the old updater's copy, or a download) and unpack it again.
+	# If that can't be done this run (download not finished, no feed, checksum mismatch, disk full),
+	# nothing has been switched yet: make sure the program is running, and try again next run.
 	if ! ensure_release "$target" "$feed"; then
 		ensure_running
 		return 1
 	fi
+
+	# Don't do anything if target = installed, running = target, and the release was not rebuilt this run.
 	running=$(running_release)
 	if [ "$target" = "$installed" ] && [ "$running" = "$target" ] && [ "$REBUILT" = 0 ]; then
 		if [ "$WANT" = "$target" ]; then log "up to date: $channel $(short "$target")"; fi
@@ -487,6 +508,8 @@ main() {
 		prune
 		return 0
 	fi
+
+	# If the script made it this far, we install the release.
 	install_release "$target" "$installed" "$running"
 }
 
