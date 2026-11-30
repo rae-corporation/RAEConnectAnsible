@@ -340,14 +340,30 @@ switch_to() {
 # that first thing, Program.cs:43) and then ran HEALTH_STABLE_SEC without systemd restarting it. None of
 # it needs the cloud: on a dead link a healthy program restarts itself (a systemctl restart, which
 # NRestarts does not count), and that must not roll a good release back.
+# Returns 0 for healthy, 1 for not. It leaves the program running either way; install_release decides
+# what happens next. A healthy release takes about a minute (HEALTH_STABLE_SEC); one that never
+# starts takes HEALTH_START_SEC (2 minutes) to fail.
 restart_and_check() {
 	local stopped restarts state waited=0
+
+	# Stop the program; systemctl waits for the old process to exit. The time is taken after that, so
+	# nothing the old process wrote can be newer than it.
 	svc stop "$SERVICE"
 	stopped=$(date +%s)
 	sleep 1.1 # from here on, a write to version.txt has a later mtime and can only be the new process's
+
+	# reset-failed clears a failed state and systemd's start limit left over from earlier crashes, so
+	# systemd doesn't refuse this start. Then start the program on whatever the service now points at.
 	svc reset-failed "$SERVICE" 2>/dev/null
 	svc start "$SERVICE"
+
+	# How many times systemd has restarted it on its own so far. A crash from here on adds to it.
 	restarts=$(prop NRestarts)
+
+	# Part 1: did it start? Wait, up to HEALTH_START_SEC, for version.txt (in the program's working
+	# folder, / on kits) to get a time newer than the stop. Writing it is the first thing the program
+	# does, so a release that can't even start (a .NET version the kit doesn't have, a missing or broken
+	# file) fails here. A missing version.txt counts as time 0.
 	until [ "$(stat -c %Y "$DATA/version.txt" 2>/dev/null || echo 0)" -gt "$stopped" ]; do
 		if [ "$waited" -ge "$HEALTH_START_SEC" ]; then
 			log "health check: the new process wrote no version.txt within ${HEALTH_START_SEC}s"
@@ -356,16 +372,25 @@ restart_and_check() {
 		sleep 1
 		waited=$((waited + 1))
 	done
+
+	# Part 2: does it stay up? Let it run for HEALTH_STABLE_SEC (reading its settings, talking to the
+	# controllers and the cloud), long enough for a crash soon after starting to show.
 	sleep "$HEALTH_STABLE_SEC"
+
+	# Then look at it, up to three times 5 seconds apart, until it's active.
 	for _ in 1 2 3; do # it may be restarting itself right now: give it a moment
 		state=$(prop ActiveState)
 		[ "$state" = active ] && break
 		sleep 5
 	done
+
+	# Unhealthy if it still isn't active, or if systemd restarted it during the check. That means it
+	# crashed, even if it's back up now.
 	if [ "$state" != active ] || [ "$(prop NRestarts)" != "$restarts" ]; then
 		log "health check: the program crashed (state $state, systemd restarts $restarts -> $(prop NRestarts))"
 		return 1
 	fi
+	# Getting here means healthy: the function returns 0.
 }
 
 # Self-repair: whatever stopped the service (a crash loop, or an old update script stopped between its
@@ -401,8 +426,19 @@ prune() {
 }
 
 # Switches the service to release $1, checks it, and either records it or goes back.
+#   $1 target:    the release to run, by sha256. ensure_release has already made releases/$1 complete.
+#   $2 installed: the release state/installed names, or empty if this script never installed one here.
+#   $3 running:   what the service runs now (a sha256, "legacy" or "other"). Only used in the log.
+# Returns 0 when the target runs and passed the health check, 1 otherwise.
+# main calls this for a new release (target != installed), and also to put the installed release back
+# when the service runs something else or its files had to be rebuilt (target = installed).
 install_release() {
 	local target=$1 installed=$2 running=$3 fallback=""
+
+	# Before anything changes, pick what to go back to if a new release fails its health check: the
+	# installed release if its files still check out, or else the old install in /RAEConnect if its dll
+	# looks real (legacy_ok). If neither, there is no fallback. Putting the installed release back
+	# (target = installed) gets no fallback either: nothing is known to be better than it.
 	if [ "$target" != "$installed" ]; then
 		if [ -n "$installed" ] && release_ok "$installed"; then
 			fallback=$installed
@@ -410,31 +446,55 @@ install_release() {
 			fallback=legacy
 		fi
 	fi
+
+	# Point current at the release and make sure the systemd drop-in runs it from there. This restarts
+	# nothing: the running program carries on as it is until the restart below.
 	log "switching to $(short "$target") (running: $(short "$running"))"
 	if ! switch_to "$target"; then
+		# Couldn't switch (a full or read-only disk, say). Nothing was restarted, so make sure the
+		# program is running and try again next run.
 		log "could not switch to $(short "$target")"
 		ensure_running
 		return 1
 	fi
+
+	# Restart the program on the release and watch it: it must write version.txt, then stay up without
+	# systemd restarting it (restart_and_check).
 	if restart_and_check; then
+		# Healthy. A new release is recorded: the release it replaces becomes previous (the old install
+		# isn't a release, so it isn't recorded), and the new one becomes installed. The sync makes
+		# sure a power cut can't lose that.
 		if [ "$target" != "$installed" ]; then
 			if [ -n "$installed" ]; then write_state previous "$installed"; fi
 			write_state installed "$target"
 			sync
 		fi
 		log "$(short "$target") is installed and healthy"
+		# Delete the releases and zips nothing needs any more (prune keeps installed, previous, running).
 		prune
 		return 0
 	fi
+
+	# Unhealthy, but this is the installed release, which passed this same check when it was installed.
+	# The release hasn't changed, so the trouble is elsewhere: don't mark it bad and don't switch away.
+	# Leave it running, and systemd keeps restarting it.
 	if [ "$target" = "$installed" ]; then
 		log "$(short "$target") passed its health check before but not now: leaving it running"
 		return 1
 	fi
+
+	# A new release failed. Add it to state/bad (which keeps the last 20) so later runs skip it.
 	mark_bad "$target"
+
+	# With nothing to go back to, the kit has nothing else that could run: leave it on the new release,
+	# and systemd keeps restarting it.
 	if [ -z "$fallback" ]; then
 		log "$(short "$target") is not healthy and there is nothing to go back to: leaving it running"
 		return 1
 	fi
+
+	# Go back to the fallback and check it too. Nothing is recorded either way: state/installed still
+	# names the release from before, and state/bad stops later runs trying this one again.
 	log "$(short "$target") is not healthy: going back to $(short "$fallback")"
 	if switch_to "$fallback" && restart_and_check; then
 		log "back on $(short "$fallback")"
