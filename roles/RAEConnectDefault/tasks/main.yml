@@ -19,14 +19,16 @@
 
 # Every 5 minutes, but the playbook only plays when this repo has changed (-o), and one copy at a time
 # (flock). Before, every kit played all of it every 5 minutes. The nightly run below plays it in full
-# whatever happened, to put back anything that drifted.
+# whatever happened, to put back anything that drifted. --clean throws away local changes in the
+# checkout on every pull: a file that a power cut left empty is restored, where without it the pull
+# fails on "local modifications" every time and the kit stops getting the playbook.
 - name: Ansible Update
   ansible.builtin.cron:
     name: "Ansible Update"
     minute: "*/5"
     hour: "*"
     # ------------------------------------- IMPORTANT! CHANGE BRANCH NAME WHEN MERGING! -VVV- (here and in the nightly run) ----------------
-    job: "flock -n /run/lock/rae-ansible-pull.lock ansible-pull -o -U https://github.com/rae-corporation/RAEConnectAnsible.git -C main site.yml >> /var/log/rae_connect_asnible.log 2>&1"
+    job: "flock -n /run/lock/rae-ansible-pull.lock ansible-pull -o --clean -U https://github.com/rae-corporation/RAEConnectAnsible.git -C main site.yml >> /var/log/rae_connect_asnible.log 2>&1"
 
 - name: Ansible nightly full run
   ansible.builtin.cron:
@@ -34,7 +36,7 @@
     minute: "{{ 60 | random(seed=ansible_machine_id | default('kit')) }}"
     hour: "3"
     # ------------------------------------- IMPORTANT! CHANGE BRANCH NAME WHEN MERGING! -VVV- ----------------------------------------------------
-    job: "flock -w 900 /run/lock/rae-ansible-pull.lock ansible-pull -U https://github.com/rae-corporation/RAEConnectAnsible.git -C main site.yml >> /var/log/rae_connect_asnible.log 2>&1"
+    job: "flock -w 900 /run/lock/rae-ansible-pull.lock ansible-pull --clean -U https://github.com/rae-corporation/RAEConnectAnsible.git -C main site.yml >> /var/log/rae_connect_asnible.log 2>&1"
 
 # apt runs, and refreshes its package lists, only for a package that is missing. Before, each of the three
 # apt tasks ran apt-get update on every play: 864 times a day per kit.
