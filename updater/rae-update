@@ -391,6 +391,9 @@ prune() {
 		hash=$(basename "$path" .zip)
 		[[ $keep == *" $hash "* ]] || rm -f "$path"
 	done
+	# A run that couldn't read the feed doesn't know which download is still wanted: it keeps them all,
+	# or every blip of the link between two runs would throw a half-done download away.
+	[ -n "$WANT" ] || return 0
 	for path in "$PARTIAL"/*/; do
 		hash=$(basename "$path")
 		[ "$hash" = "$WANT" ] || rm -rf "$path"

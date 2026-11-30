@@ -186,6 +186,32 @@ t_link_drops() {
 	check "one restart" [ "$(starts)" = 1 ]
 }
 
+# Found on the bench kit (2026-11-30): a run that found the feed down pruned the half-done download, and
+# the next run started over from byte 0.
+t_feed_down_mid_download() {
+	new_kit feed-down-mid-download
+	local h1 h2 kept
+	h1=$(publish production good v1)
+	run_updater
+	check "v1 is installed first" [ "$(installed)" = "$h1" ]
+	stop_feed
+	FEED_DROP_AFTER=30000 start_feed
+	h2=$(publish production good v2)
+	run_updater
+	kept=$(stat -c %s "$ROOT/partial/$h2/connect.zip" 2>/dev/null || echo 0)
+	check "v2's first run stops partway" [ "$kept" -gt 0 ]
+	check "with v1 still installed" [ "$(installed)" = "$h1" ]
+	stop_feed
+	run_updater
+	check "a run with the feed down says no change" logged "no change"
+	check "and keeps v2's download" [ "$(stat -c %s "$ROOT/partial/$h2/connect.zip" 2>/dev/null || echo 0)" = "$kept" ]
+	start_feed
+	run_updater
+	check "v2 is installed once the feed is back" [ "$(installed)" = "$h2" ]
+	check "its download resumed from byte $kept" logged "downloading from .*, from byte $kept"
+	check "only v1's and v2's first requests start at byte 0" [ "$(grep -c '/connect\.zip -$' "$K/feed.log")" = 2 ]
+}
+
 t_two_runs() {
 	new_kit two-runs
 	publish production good v1 >/dev/null
@@ -428,7 +454,7 @@ scenario() {
 	fi
 }
 
-for name in first-install feed-down html-checksum link-drops two-runs corrupt-download rollback-crash \
+for name in first-install feed-down html-checksum link-drops feed-down-mid-download two-runs corrupt-download rollback-crash \
 	rollback-late-crash rollback-silent rollback-to-old-install bricked-kit old-update-script self-repair service-down \
 	disk-full old-zip-reused channels cut-during-switch releases-pruned; do
 	scenario "$name"
