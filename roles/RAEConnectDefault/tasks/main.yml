@@ -17,6 +17,44 @@
     mode: '0644'
   become: true
 
+# A power cut in the half minute after a pull that downloads new commits can leave git's new object
+# files empty, because git doesn't force them to disk by default. The checkout then fails every pull
+# and never recovers (the bench kit, 13 Nov 2026). These make git sync each object it writes. Git 2.36
+# and later read core.fsync; older git reads core.fsyncObjectFiles.
+# They sit in a block with a rescue so a failure here (a leftover /etc/gitconfig.lock, say) is noted in
+# the log and the tasks below still run: this is a safeguard, and must not stop the rest of the play.
+- name: Make git sync fetched objects to disk
+  block:
+    - name: Read git's version
+      ansible.builtin.command: git --version
+      register: git_version
+      changed_when: false
+      check_mode: false  # it only reads, and the two tasks below need its output under --check too
+
+    - name: Make git sync fetched objects to disk (git 2.36 and later)
+      ansible.builtin.shell: >
+        git config --system --get core.fsync | grep -qx committed ||
+        { git config --system core.fsync committed && echo changed; }
+      register: git_fsync
+      changed_when: "'changed' in git_fsync.stdout"
+      when: git_version.stdout.split()[2] is version('2.36', '>=')
+      become: true
+
+    - name: Make git sync fetched objects to disk (git before 2.36)
+      ansible.builtin.shell: >
+        git config --system --get core.fsyncObjectFiles | grep -qx true ||
+        { git config --system core.fsyncObjectFiles true && echo changed; }
+      register: git_fsync_old
+      changed_when: "'changed' in git_fsync_old.stdout"
+      when: git_version.stdout.split()[2] is version('2.36', '<')
+      become: true
+  rescue:
+    - name: Note that git's sync setting could not be set
+      ansible.builtin.debug:
+        msg: >-
+          Could not set git's sync-to-disk option, so a power cut can still corrupt this kit's
+          checkout. The rest of the playbook carries on.
+
 - name: Ansible Update
   ansible.builtin.cron:
     name: "Ansible Update"
